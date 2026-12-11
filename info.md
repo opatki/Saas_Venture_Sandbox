@@ -1,71 +1,90 @@
-Before you go on (not on camera)
-Open two terminal tabs, both in week6/day3-aws-infra. In each, run A=scripts/aws-local.sh.
-Run docker ps --filter name=floci. It should show healthy.
-Run $A cloudformation list-stacks. It should show no live day3-app. If you rehearse, delete the stack afterwards with $A cloudformation delete-stack --stack-name day3-app.
-Open these in your editor:
-infrastructure/application.yaml, scrolled to the Service resource.
-parameters.used.json.
-update-parameters.json.
-Increase the terminal font size.
+Before you start (not on the clock)
+Start the database: docker compose up -d --wait.
+Open two terminal tabs, both in week7/day3-retrieval, with the font large.
+Open these in VS Code, ready to jump to:
+fusion.py:45
+eligibility.py:24-29
+support_service.py:127
+Do one dry run of the commands so the first run isn't cold.
 
-PART 1: The problem (0:00–0:35)
-[SAY, with the editor or a blank screen showing]
-The deliverable was to write the infrastructure: the network, the load balancer, the security rules, the permissions and the storage for the app they gave us in the started code. Essentially, it was to make it so that anyone can rebuild it with one command. The tool for that is CloudFormation. You describe what you want in a YAML file, and AWS builds it, in order, and can also tear it down cleanly.
-Since we didn’t want any cloud bills, we used Floci, which is a local AWS emulator in Docker."
-PART 2: The approach (0:35–1:30)
-[DO: switch to application.yaml, scroll slowly past the resource list]
-[SAY]
-"The template builds 26 resources. There's the VPC, a private network. Inside it, a load balancer. Behind it, one container runs the app, and a bucket sits to the side for storage.
-2 design decisions mattered most."
-[DO: scroll to the security groups, then the Service block with AssignPublicIp: DISABLED]
-[SAY]
-Highlight line 151, ctrl f assignpublicIp
-"The first design decision was least access. I made sure to only accept traffic on port 18080, only from my IP range and it has no public IP. Nobody can walk around the load balancer.
-Highlight line 210
-Second one was no accidental permissions. The app's IAM roles can start a container and nothing else. The bucket blocks all public access.
+Part 1: The problem (0:00–0:40)
+On day 3 of the deliverable, The ask was to build a support assistant that gives answers it can prove. Every answer has to cite its sources, and it can never leak someone else's order or quote an old policy. We had to do this using RAG, retrieval-augmented generation so that the assistant looks things up in its knowledge base before it answers and gives a more informed response."
+Part 2: The approach (0:40–1:25)
+[Switch to VS Code]
 
-[DO: flip to parameters.used.json]
-[SAY]
-"The template takes six parameters, and bad values get rejected before anything is created. I wrote a validator with 12 unit tests, and I wrote the tests first.
-PART 3: Live demo (1:30–2:50)
-[DO: tab 1. Type and run]
-$A cloudformation create-stack --stack-name day3-app \
-  --template-body file://infrastructure/application.yaml \
-  --parameters file://parameters.used.json --capabilities CAPABILITY_IAM
-[SAY while it runs]
-"One command. CloudFormation works out the order itself: network first, then the load balancer, then the container."
-[DO]
-$A cloudformation describe-stacks --stack-name day3-app --query 'Stacks[0].StackStatus' --output text
-[SAY]
-"CREATE_COMPLETE. All 26 resources are up."
-[DO]
-URL=$($A cloudformation describe-stacks --stack-name day3-app \
-  --query 'Stacks[0].Outputs[?OutputKey==`ApplicationUrl`].OutputValue | [0]' --output text)
-curl -i "$URL/health"; curl "$URL/status"
-[SAY]
-"That URL came from the stack's outputs, not from me typing it. /health returns 200, and /status says the deployment label is initial."
-[DO: ask the audience, with a pause]
-"Now, to preview the change I’ll type in this command"
-[DO]
-$A cloudformation create-change-set --stack-name day3-app --change-set-name label-day3-v2 \
-  --change-set-type UPDATE --use-previous-template \
-  --parameters file://update-parameters.json --capabilities CAPABILITY_IAM
-$A cloudformation describe-change-set --stack-name day3-app --change-set-name label-day3-v2 \
-  --query 'Changes[].ResourceChange.[LogicalResourceId,Action,Replacement]' --output text
-[SAY, pointing at the output]
-"Only two resources change: the task definition (the container's recipe) and the service. No network, no permissions, no bucket. That's the safety net. If this had said 'replace the VPC', I'd stop."
-[DO]
-$A cloudformation execute-change-set --stack-name day3-app --change-set-name label-day3-v2
-[SAY while it runs, about 30 seconds]
-"While it rolls out, the point is that the old task keeps serving until the new one is ready."
-[DO: when the stack shows UPDATE_COMPLETE]
-curl "$URL/status"
-[SAY]
-"day3-v2. Same URL, new label, and nothing else touched."
-Fallback: if the update drags, run the curl anyway and say "the rollout is still draining, I'll show the result from my evidence log." Then open docs/evidence.md section 5.
-PART 4: Wrap-up (2:50–3:00)
-[SAY]
-"Afterwards I deleted the stack and checked every resource ID, so nothing was left behind.
-One limitation, stated plainly: the emulator doesn't enforce security-group egress rules, so the locked-down design is proven as template intent, not as enforcement. I marked that as partial in my evidence rather than claiming a pass.
-The takeaway is that infrastructure as code means previewable, repeatable and deletable. Questions?"
+
+My approach uses reciprocal rank fusion:
+
+
+Dense search finds chunks by meaning, and sparse search finds them by exact keywords. 
+
+
+Each approach is good at something different, but together they would find the most similar chunk, right?
+
+
+So I used Reciprocal Rank Fusion which gives each chunk a score for its rank in each search. 
+
+
+[DO: switch to VS Code, open fusion.py, highlight line 45.]
+
+
+This line is the whole formula. A chunk that ranks high in both dense search and sparse search is the most semantically similar to the query so it will be the one that will be retrieved.
+
+
+[DO: click to eligibility.py, highlight lines 24–29.]
+
+
+Then in this file, I have a gate. Anything that is archived, or not yet in effect, is thrown out before it can reach the answer. 
+
+
+
+
+Then i have some rules set in place to protect the customer
+[DO: click to support_service.py and highlight lines 98-104. ]
+
+
+The first rule stops people reading orders that aren't theirs. 
+
+
+This lookup needs both the customer ID, which comes from the logged-in session and the order ID. If either one doesn't match, you get nothing back, so nobody can read someone else's order. 
+
+
+[highlight lines line 128.]
+
+
+The second rule stops the answer being about a product they didn't buy.
+
+
+The product comes from the order, not from the request. So even if a customer claims they bought a different product, the system tells them what they really bought.
+
+
+Part 3: Live demo (1:25–2:50)
+[DO: switch to the terminal and run:]
+uv run python evaluation/run_day3.py | jq -c '.[] | {case_id, actual_state, citations}'
+SAY (while it runs): "This runs ten fake customer conversations through the assistant. The second half just trims the output to three things: which case, what the assistant decided, and which sources it cited."
+
+
+[DO: when output appears, point at CASE-06, then CASE-09.]
+
+
+"Every answer lists exactly which order, product and policy it used. Everything else is pretty straightforward here like  2 things to point out here.
+
+
+In CASE-06 a customer asks about someone else's order. The result is not found, with zero citations and nothing leaked. 
+
+
+In CASE-09 the request says one product, but the customer's order says another. The system trusts the order and answers about the speaker they actually bought.
+
+
+[DO: run:]
+jq -c '.[] | select(.stage=="fused_candidates") | .details | {eligible_count, ineligible, candidates: [.candidates[] | {source_id, methods, eligible}]}' trace-output/day3-redacted-trace.json
+SAY (while it runs): "That last run saved a trace, a step-by-step receipt of what the system did. This command opens it and shows only the step where the two search methods were merged."
+
+
+[DO: when output appears, point at the ineligible list, then at POL-RET-2026.]
+
+
+SAY: "Four policies were found. The 2024 one is ARCHIVED and the 2027 one is NOT_YET_EFFECTIVE, so both were thrown out before they could reach the answer. The 2026 return policy was found by both search methods, so it's the one cited."
+[DO: run:]
+
 
