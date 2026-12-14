@@ -1,90 +1,92 @@
-Before you start (not on the clock)
-Start the database: docker compose up -d --wait.
-Open two terminal tabs, both in week7/day3-retrieval, with the font large.
-Open these in VS Code, ready to jump to:
-fusion.py:45
-eligibility.py:24-29
-support_service.py:127
-Do one dry run of the commands so the first run isn't cold.
 
-Part 1: The problem (0:00–0:40)
-On day 3 of the deliverable, The ask was to build a support assistant that gives answers it can prove. Every answer has to cite its sources, and it can never leak someone else's order or quote an old policy. We had to do this using RAG, retrieval-augmented generation so that the assistant looks things up in its knowledge base before it answers and gives a more informed response."
-Part 2: The approach (0:40–1:25)
-[Switch to VS Code]
+"So, in the starter code they gave us, Relay Market has a working support backend: product lookup, order lookup, and a policy-grounded assessment engine. 
+But, An AI agent can't use it, because there's no standard contract between them.
 
 
-My approach uses reciprocal rank fusion:
+So, the deliverable was to publish it over MCP, the Model Context Protocol where the client calls tools/list to discover tools and their JSON Schemas, then tools/call to invoke them.
 
 
-Dense search finds chunks by meaning, and sparse search finds them by exact keywords. 
+[ PRD.md Functional contracts table]
 
 
-Each approach is good at something different, but together they would find the most similar chunk, right?
+"There were 3 tools we had to implement: 
+One tool involved looking up a product, looking up an order, and assessing a support question. All three are read-only, and none accepts a customer ID."
+
+[ Show tools.py, lines 44–51]
 
 
-So I used Reciprocal Rank Fusion which gives each chunk a score for its rank in each search. 
+"This is the whole product tool: it calls the existing application and converts expected failures into structured results."
 
 
-[DO: switch to VS Code, open fusion.py, highlight line 45.]
+"My approach was a thin adapter with separate modules for schemas, handlers, errors, results and tracing. Three decisions matter."
 
 
-This line is the whole formula. A chunk that ranks high in both dense search and sparse search is the most semantically similar to the query so it will be the one that will be retrieved.
+[strict_server.py line 26]
+"I reject any argument the tool schema doesn't declare, before a handler runs. So a customer_id never gets in. Identity comes from a host-set context instead."
 
 
-[DO: click to eligibility.py, highlight lines 24–29.]
+[ results.py line 38]
 
 
-Then in this file, I have a gate. Anything that is archived, or not yet in effect, is thrown out before it can reach the answer. 
+"For results, This function picks the outcome by checking the application's explicit outcome enum, never by reading the answer text."
+
+
+[line 46]
+[line 54]
+
+
+So it structures the results to say that specific outcome
+
+
+[errors.py line 65]
+
+
+"Errors map by exception type to fixed, safe messages. Unknown exceptions re-raise, so bugs aren't disguised as normal results."
+
+1:15–2:50 — Demo
+[SAY]
+"Now the proof, using a deterministic client with no LLM."
+
+
+"This command starts the server over stdio, does the MCP handshake, lists the tools, and replays six scripted customer conversations."
+
+
+[DO] Run:
+uv run python -m relay_mcp.client --fixture fixtures/day4-mcp/tool_conversations.jsonl
+[SAY] (immediately after running)
 
 
 
 
-Then i have some rules set in place to protect the customer
-[DO: click to support_service.py and highlight lines 98-104. ]
+For the first conversation MCP-01: product lookup
+[SAY] "The get_product tool returns SUCCESS because the ID matches the pattern and the product exists."
 
 
-The first rule stops people reading orders that aren't theirs. 
+For MCP-02: 
+"The order lookup succeeds because it belongs to the trusted customer. 
+And for the assess support request tool, it returns RETURN_PATH, because it's inside the 30-day window.
+For MCP-03
+"The customer tries using a valid ID, but it belongs to another customer, so the application raises a not-found error. We return a fixed message and order: null, so nothing leaks, and it looks the same as an order that doesn't exist."
 
 
-This lookup needs both the customer ID, which comes from the logged-in session and the order ID. If either one doesn't match, you get nothing back, so nobody can read someone else's order. 
+For MCP-04 which is the malformed ID case
+Schema validation rejects the id before the handler runs. That's why this is the one case with is_error: true and no structured result.
 
 
-[highlight lines line 128.]
+For MCP-05 the missing information case,
+A different customer asks about returning a product but gives no order. Without an order, the system can't establish the delivery date or ownership. So it returns NEEDS_INFORMATION and tells the customer to provide the order ID, rather than guessing.
 
 
-The second rule stops the answer being about a product they didn't buy.
+And finally MCP-06 which is the refund request
+[SAY] "'The customer asks for a refund, which this read-only service can't do. The application flags that explicitly, and my layer reports UNSUPPORTED_ACTION while still returning the guidance and action_performed: false, so nothing was created and the customer still gets a next step.
 
 
-The product comes from the order, not from the request. So even if a customer claims they bought a different product, the system tells them what they really bought.
 
 
-Part 3: Live demo (1:25–2:50)
-[DO: switch to the terminal and run:]
-uv run python evaluation/run_day3.py | jq -c '.[] | {case_id, actual_state, citations}'
-SAY (while it runs): "This runs ten fake customer conversations through the assistant. The second half just trims the output to three things: which case, what the assistant decided, and which sources it cited."
+"So overall we just implemented three read-only tools, closed schemas, trusted identity and typed failures, without touching any of the underlying business logic.
 
 
-[DO: when output appears, point at CASE-06, then CASE-09.]
 
 
-"Every answer lists exactly which order, product and policy it used. Everything else is pretty straightforward here like  2 things to point out here.
-
-
-In CASE-06 a customer asks about someone else's order. The result is not found, with zero citations and nothing leaked. 
-
-
-In CASE-09 the request says one product, but the customer's order says another. The system trusts the order and answers about the speaker they actually bought.
-
-
-[DO: run:]
-jq -c '.[] | select(.stage=="fused_candidates") | .details | {eligible_count, ineligible, candidates: [.candidates[] | {source_id, methods, eligible}]}' trace-output/day3-redacted-trace.json
-SAY (while it runs): "That last run saved a trace, a step-by-step receipt of what the system did. This command opens it and shows only the step where the two search methods were merged."
-
-
-[DO: when output appears, point at the ineligible list, then at POL-RET-2026.]
-
-
-SAY: "Four policies were found. The 2024 one is ARCHIVED and the 2027 one is NOT_YET_EFFECTIVE, so both were thrown out before they could reach the answer. The 2026 return policy was found by both search methods, so it's the one cited."
-[DO: run:]
 
 
