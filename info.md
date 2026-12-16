@@ -1,92 +1,92 @@
-
-"So, in the starter code they gave us, Relay Market has a working support backend: product lookup, order lookup, and a policy-grounded assessment engine. 
-But, An AI agent can't use it, because there's no standard contract between them.
+> "Hello everyone, for this sprint, I implemented 2 things: our CI/CD pipeline and our OCR engine. I'll cover our CI/CD pipeline first. Then I'll show the OCR receipt flow, which turns an uploaded receipt into structured data using S3, SQS, Lambda and Textract."
 
 
-So, the deliverable was to publish it over MCP, the Model Context Protocol where the client calls tools/list to discover tools and their JSON Schemas, then tools/call to invoke them.
+[Diagram in ci-cd.md`]
+> Here’s an overview of our pipeline. 
+> A push to `dev` starts two jobs, one after the other."
 
 
-[ PRD.md Functional contracts table]
+*Point to the first rectangle.*
+> "The build job builds an arm64 image, scans it with Trivy, pushes it to ECR tagged with the git SHA, then signs the image digest with cosign."
 
 
-"There were 3 tools we had to implement: 
-One tool involved looking up a product, looking up an order, and assessing a support question. All three are read-only, and none accepts a customer ID."
-
-[ Show tools.py, lines 44–51]
+*Point to the second rectangle.*
+> "When the build passes, the deploy job starts on its own. It verifies the signature, builds the frontend, updates the CloudFormation stack using our `mjolnir.sh` script, and waits until the ECS service is stable to deploy."
 
 
-"This is the whole product tool: it calls the existing application and converts expected failures into structured results."
+**SAY (the approval step):**
+> "We originally planned a manual approval step between the build and deploy steps, but we dropped it since we needed required reviewers in Github and that isn't available for private repos on the free plan. 
+> So, we decided that the PR review and branch protection on `dev` would be enough protection to build and deploy directly.
 
 
-"My approach was a thin adapter with separate modules for schemas, handlers, errors, results and tracing. Three decisions matter."
+*Point to the two subgraph labels.*
+> "Notice that there are two different roles: BuildRole and DeployRole. We designed this so that the build job can push and sign images but can't touch the stack, and the deploy job can update the stack but only accepts an image that was signed by this workflow on the `dev` branch.
 
 
-[strict_server.py line 26]
-"I reject any argument the tool schema doesn't declare, before a handler runs. So a customer_id never gets in. Identity comes from a host-set context instead."
+[Show run on github]
+> "This is the real run that built and deployed the app this morning. Build finished, and deploy started straight away. 
+> Neither job has an AWS key. Each one asks GitHub for a short-lived token and trades it for temporary credentials."
 
 
-[ results.py line 38]
+[Show BuildRole's IAM Console]
+> "In the IAM console, we can see the trust relationships for the 2 roles. BuildRole only trusts a push to `dev` 
+[Highlight token actions]
+> (we can change this to main before we merge obviously). BuildRole can push to one ECR repository and nothing else.
+[Show DeployRole's IAM Console]
+> DeployRole only trusts jobs in the `prod` environment. 
+[Highlight token actions]
+> Also, DeployRole has no IAM write access.
 
 
-"For results, This function picks the outcome by checking the application's explicit outcome enum, never by reading the answer text."
+> So, each role trusts exactly one token subject. We built it this way so a leaked token or a bad workflow change can only do the one job that role exists for, instead of giving the whole pipeline access to everything. So, if the pipeline is compromised, there isn't much damage."
 
 
-[line 46]
-[line 54]
+[Show ECR Console]
 
 
-So it structures the results to say that specific outcome
+> In the ECR console, we can see the image, tagged by SHA, and next to it the cosign signature. 
+> Fargate doesn't check signatures itself, so the deploy job's verify step is the enforcement so that only an image built by this workflow on `dev` can be deployed."
 
 
-[errors.py line 65]
+[Show Diagram README.md]
+> "Now I'll cover the OCR. When the backend uploads a receipt to S3, and then sends a notification to an SQS queue. 
+> The Lambda reads the queue and runs Textract. It saves the result to DynamoDB and publishes a `ReceiptOcrComplete` event to Kafka, which the backend consumes. Messages that fail five times go to a dead-letter queue. 
+> This is all provisioned with SAM and nested in the main CloudFormation stack, so one deploy creates it."
 
 
-"Errors map by exception type to fixed, safe messages. Unknown exceptions re-raise, so bugs aren't disguised as normal results."
-
-1:15–2:50 — Demo
-[SAY]
-"Now the proof, using a deterministic client with no LLM."
+> Now I’ll quickly demo a receipt upload."
+> "I'm uploading a real receipt photo here from Staples
 
 
-"This command starts the server over stdio, does the MCP handshake, lists the tools, and replays six scripted customer conversations."
+[Receipts page, click **Upload Receipt** and upload `staples.jpg`.]
+> "While that runs: the file lands in S3, S3 queues a message, and the Lambda picks it up and sends the image to Textract. 
+> We can see that it is 125 dollars. The result is saved, and an event goes back to the backend. The page updates by itself because the backend pushes the status over server-sent events, so there's no refresh."
 
 
-[DO] Run:
-uv run python -m relay_mcp.client --fixture fixtures/day4-mcp/tool_conversations.jsonl
-[SAY] (immediately after running)
+[S3 console]
+> "This is the S3 console. Now if we refresh, we see that it created a new folder 
+[click on the folder]
+> with the new uploaded receipt"
 
 
+[DynamoDB console]
+> "And in the DynamoDB console. Here's the result it saved. We can see that the price is 125 and the merchant is Staples which is what we saw in the app as well"
 
 
-For the first conversation MCP-01: product lookup
-[SAY] "The get_product tool returns SUCCESS because the ID matches the pattern and the product exists."
+[staples.json]
+> I’ll quickly show you the textract output and how it reads the receipts. The raw Textract response is dropped after parsing but this is what Textract sends back for this particular receipt: a list of fields, each with a type, a value and a confidence."
 
 
-For MCP-02: 
-"The order lookup succeeds because it belongs to the trusted customer. 
-And for the assess support request tool, it returns RETURN_PATH, because it's inside the 30-day window.
-For MCP-03
-"The customer tries using a valid ID, but it belongs to another customer, so the application raises a not-found error. We return a fixed message and order: null, so nothing leaks, and it looks the same as an order that doesn't exist."
+[ReceiptOcrProcessor.java:112-118]
+> "There’s one important thing with Textract I wanted to highlight. How do we prevent already processed uploads from getting run through the engine twice?
+> At line 112, it checks for an existing result. If the upload is already processed, it skips Textract, so we don't pay for it twice, and just republishes the initial result. 
 
 
-For MCP-04 which is the malformed ID case
-Schema validation rejects the id before the handler runs. That's why this is the one case with is_error: true and no structured result.
+[lines `140-146`]
+> At line 140 it stores the result before publishing. If Kafka is down, the result is already saved, and the retry replays the publish. The DynamoDB write is also conditional, so an old upload can never overwrite a re-upload's result."
 
 
-For MCP-05 the missing information case,
-A different customer asks about returning a product but gives no order. Without an order, the system can't establish the delivery date or ownership. So it returns NEEDS_INFORMATION and tells the customer to provide the order ID, rather than guessing.
-
-
-And finally MCP-06 which is the refund request
-[SAY] "'The customer asks for a refund, which this read-only service can't do. The application flags that explicitly, and my layer reports UNSUPPORTED_ACTION while still returning the guidance and action_performed: false, so nothing was created and the customer still gets a next step.
-
-
-
-
-"So overall we just implemented three read-only tools, closed schemas, trusted identity and typed failures, without touching any of the underlying business logic.
-
-
-
-
+[Show Cloudwatch alarms]
+> "We also monitor all of this with CloudWatch alarms covering the Lambda, the queue, the dead-letter queue and cost per receipt. Together these two pieces get code to production with no stored secrets, and turn a phone photo into matched data in seconds. Aarush can talk more about these so i'll hand it off to him"
 
 
