@@ -1,92 +1,125 @@
-> "Hello everyone, for this sprint, I implemented 2 things: our CI/CD pipeline and our OCR engine. I'll cover our CI/CD pipeline first. Then I'll show the OCR receipt flow, which turns an uploaded receipt into structured data using S3, SQS, Lambda and Textract."
 
 
-[Diagram in ci-cd.md`]
-> Here’s an overview of our pipeline. 
-> A push to `dev` starts two jobs, one after the other."
+## 0:00 to 0:30 | The problem
+**Show: Diagram 1 (the idea in five steps).**
 
 
-*Point to the first rectangle.*
-> "The build job builds an arm64 image, scans it with Trivy, pushes it to ECR tagged with the git SHA, then signs the image digest with cosign."
+"Hey everyone! My work involved building the RAG-grounded deduction suggestion feature.
+If a user looks at a transaction and asks, 'Why is this deductible?' An LLM answering from memory would hallucinate and confidently invent tax rules.
 
 
-*Point to the second rectangle.*
-> "When the build passes, the deploy job starts on its own. It verifies the signature, builds the frontend, updates the CloudFormation stack using our `mjolnir.sh` script, and waits until the ECS service is stable to deploy."
+To prevent this from happening, we use RAG with a knowledge base of two sources: 4 IRS publication documents and the user's own past decisions.
 
 
-**SAY (the approval step):**
-> "We originally planned a manual approval step between the build and deploy steps, but we dropped it since we needed required reviewers in Github and that isn't available for private repos on the free plan. 
-> So, we decided that the PR review and branch protection on `dev` would be enough protection to build and deploy directly.
+It finds the evidence, re-ranks it, and lets the model answer only from that. Every answer must cite a real source, and if it can't, it refuses."
 
 
-*Point to the two subgraph labels.*
-> "Notice that there are two different roles: BuildRole and DeployRole. We designed this so that the build job can push and sign images but can't touch the stack, and the deploy job can update the stack but only accepts an image that was signed by this workflow on the `dev` branch.
+## 0:30 to 1:45 | The feature in the app
+**Show: the browser on `/deductions`. Click a Needs Review item (the Meals one). In the panel, use the Ask box with the default question, "Why is this deductible?". Wait for the answer, then point at the citation chips. Click an IRS chip so it opens the publication. If there is a chip for a past transaction, click it and show it opens that transaction in the app.**
 
 
-[Show run on github]
-> "This is the real run that built and deployed the app this morning. Build finished, and deploy started straight away. 
-> Neither job has an AWS key. Each one asks GitHub for a short-lived token and trades it for temporary credentials."
+**Show: the browser on `/deductions`.**
 
 
-[Show BuildRole's IAM Console]
-> "In the IAM console, we can see the trust relationships for the 2 roles. BuildRole only trusts a push to `dev` 
-[Highlight token actions]
-> (we can change this to main before we merge obviously). BuildRole can push to one ECR repository and nothing else.
-[Show DeployRole's IAM Console]
-> DeployRole only trusts jobs in the `prod` environment. 
-[Highlight token actions]
-> Also, DeployRole has no IAM write access.
+Here's the updated deductions page, I'll just click on this needs review item here.
 
 
-> So, each role trusts exactly one token subject. We built it this way so a leaked token or a bad workflow change can only do the one job that role exists for, instead of giving the whole pipeline access to everything. So, if the pipeline is compromised, there isn't much damage."
+**Click a Needs Review item.**
 
 
-[Show ECR Console]
+"This is a transaction the app flagged for review.
+In the Ask box I can type in any question but I'll just use the default question for now.
 
 
-> In the ECR console, we can see the image, tagged by SHA, and next to it the cosign signature. 
-> Fargate doesn't check signatures itself, so the deploy job's verify step is the enforcement so that only an image built by this workflow on `dev` can be deployed."
+**In the panel, use the Ask box with the default question, "Why is this deductible?".**
 
 
-[Show Diagram README.md]
-> "Now I'll cover the OCR. When the backend uploads a receipt to S3, and then sends a notification to an SQS queue. 
-> The Lambda reads the queue and runs Textract. It saves the result to DynamoDB and publishes a `ReceiptOcrComplete` event to Kafka, which the backend consumes. Messages that fail five times go to a dead-letter queue. 
-> This is all provisioned with SAM and nested in the main CloudFormation stack, so one deploy creates it."
+This goes through the Java app, which forwards my own login token to a Python sidecar, so the owner comes from the token and never from anything the browser sends.
 
 
-> Now I’ll quickly demo a receipt upload."
-> "I'm uploading a real receipt photo here from Staples
+The answer comes back with citation chips.
 
 
-[Receipts page, click **Upload Receipt** and upload `staples.jpg`.]
-> "While that runs: the file lands in S3, S3 queues a message, and the Lambda picks it up and sends the image to Textract. 
-> We can see that it is 125 dollars. The result is saved, and an event goes back to the backend. The page updates by itself because the backend pushes the status over server-sent events, so there's no refresh."
+**Point at the citation chips.**
 
 
-[S3 console]
-> "This is the S3 console. Now if we refresh, we see that it created a new folder 
-[click on the folder]
-> with the new uploaded receipt"
+This chip is the IRS publication it came from, and it opens on irs.gov.
 
 
-[DynamoDB console]
-> "And in the DynamoDB console. Here's the result it saved. We can see that the price is 125 and the merchant is Staples which is what we saw in the app as well"
+**Click an IRS chip so it opens the publication.**
 
 
-[staples.json]
-> I’ll quickly show you the textract output and how it reads the receipts. The raw Textract response is dropped after parsing but this is what Textract sends back for this particular receipt: a list of fields, each with a type, a value and a confidence."
+Then, in here the user can read more and find out why the app marked that deduction as deductible or they can just send this to their tax professional if they ask for proof.
 
 
-[ReceiptOcrProcessor.java:112-118]
-> "There’s one important thing with Textract I wanted to highlight. How do we prevent already processed uploads from getting run through the engine twice?
-> At line 112, it checks for an existing result. If the upload is already processed, it skips Textract, so we don't pay for it twice, and just republishes the initial result. 
 
 
-[lines `140-146`]
-> At line 140 it stores the result before publishing. If Kafka is down, the result is already saved, and the retry replays the publish. The DynamoDB write is also conditional, so an old upload can never overwrite a re-upload's result."
+## 1:45 to 2:20 | A question it can't support
 
 
-[Show Cloudwatch alarms]
-> "We also monitor all of this with CloudWatch alarms covering the Lambda, the queue, the dead-letter queue and cost per receipt. Together these two pieces get code to production with no stored secrets, and turn a phone photo into matched data in seconds. Aarush can talk more about these so i'll hand it off to him"
+Now, let's try it with a question the evidence can't support.
+
+
+**Show: in the same Ask box, type "Can I deduct my dog Pogo's vet bills?"**
+
+
+With the guardrails I have set up, it doesn't guess. We get the fixed answer, 'I can't justify this deduction from your history or IRS guidance' and no links.
+
+
+Let me show you how this works in the background. It isn't up to the model's to decide.
+
+
+The model replies with an answer and the ids it cited. The code keeps only ids that retrieval actually returned, so an invented source is dropped, and if none are left, or the reply doesn't parse, the answer is replaced with the refusal."
+
+
+## 2:20 to 3:10 | How retrieval works
+**Show: Diagram 2 (where the evidence comes from).**
+
+
+"So where does the model get its evidence? From one database table. It holds two kinds of rows. The first is the IRS guides: about 3,500 passages from four publications, shared by every user. The second is the user history: one short note for every deduction they have confirmed, like 'Delta flight, categorized as Travel, 100% deductible.' Every row has an embedding, a list of 384 numbers that captures its meaning, so passages that mean similar things end up close together."
+
+
+"When I ask a question, it gets turned into the same kind of numbers, and the database finds the rows closest to it."
+
+
+**Show: `retrieval/pgvector.py`, line 22, with the query highlighted.**
+
+
+"Here's the query. The WHERE clause is the privacy rule, ensuring only my transactions are retrieved. ORDER BY embedding <=> query is cosine distance, and that operator lets Postgres use the HNSW index instead of scanning every row. LIMIT determines how many chunks to pull.
+
+
+## 3:10 to 3:45 | The re-ranker and the results
+**Show: `retrieval/rerank.py`, then Diagram 4 (before and after).**
+
+
+Let me now quickly talk about the reranking functionality
+
+
+So I retrieve 24 candidates, re-rank them, and keep the best 8. If scoring ever fails, it falls back to the vector order, so re-ranking can't break a request. I measured this against retrieving just the top 8 on a the golden set, scoring how high the right IRS passage lands in the results and context precision went up nearly 10%, which was a real improvement.
+
+
+## 3:45 to 4:00 | Close
+That's pretty much everything I wanted to show, I'm open to any questions you may have.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Main limitation. The answers you saw were generated by the Groq API, using an open-source model on the free tier. The scorer is built and tested, but the free tier's daily request limit is too small to run the full 50-question evaluation. Perhaps if we w
+
+
+
+
 
 
